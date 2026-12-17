@@ -152,15 +152,16 @@ airlock run -- claude
 - **Audit.** `airlock replay` shows a session, `airlock verify` checks its chain, `airlock export`
   writes it with secrets redacted.
 
-Setup costs about a millisecond, and the proxy well under one per request (`make bench`; method
-and reference hardware in [docs/bench.md](docs/bench.md)):
+Setup costs under 1.5 ms, and the proxy well under a millisecond per request (`make bench` on
+v0.1.1, [result file](bench/results/published/macos-arm64.json); method in
+[docs/bench.md](docs/bench.md)):
 
 | | macOS 15.6, Apple M4 | Bar |
 |---|---|---|
-| airlock's pre-spawn setup, p50 / p95 | 1.22 / 1.50 ms | p50 < 1.5 ms |
-| Launch until the agent execs, over launching it directly, p50 | 4.77 ms | published |
-| Added latency per proxied request, p99 (tunnel / intercept / with credential swap and scrub) | 0.00 / 0.02 / 0.14 ms | < 1 ms |
-| Idle rss of the airlock process | 6.2 MB | < 15 MB |
+| airlock's pre-spawn setup, p50 / p95 | 1.39 / 1.44 ms | p50 < 1.5 ms |
+| Launch until the agent execs, over launching it directly, p50 | 5.11 ms | published |
+| Added latency per proxied request, p99 (tunnel / intercept / with credential swap and scrub) | 0.00 / 0.02 / 0.13 ms | < 1 ms |
+| Idle rss of the airlock process | 6.6 MB | < 15 MB |
 
 ## Threat model
 
@@ -184,7 +185,7 @@ against processes outside the session. See [SECURITY.md](SECURITY.md).
 - **The guard acts after the write**, leaving a short window in which a program outside the session
   could run a planted hook.
 - **Blocked file access isn't in the audit log yet.** The kernel enforces it, but
-  `airlock replay --denied` lists only network, proxy and gate denials in v0.1.0.
+  `airlock replay --denied` lists only network, proxy and gate denials in v0.1.
 - **New ptys are off by default** (pexpect, node-pty, `script`), since allowing them lets the agent
   open your other terminals. `[terminal] new_ptys = true` in your user config turns them on.
 - **Keychain-only clients** (such as Claude Code's subscription login) can't reach the Keychain

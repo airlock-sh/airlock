@@ -82,7 +82,7 @@ Terms used throughout:
 ## Benchmarks
 
 - [ ] **REL-BENCH-001**: The reference benchmark hardware shall be an Apple Silicon Mac on the latest macOS and an x86_64 Linux host on kernel ≥ 6.8, each recorded with exact model, CPU, memory and OS build in `docs/bench.md`.
-- [x] **REL-BENCH-002**: `make bench` shall measure, and print as a Markdown table and write as JSON to `bench/results/`:
+- [x] **REL-BENCH-002**: `make bench` shall measure, and print as a Markdown table and write as JSON to `bench/results/<os>-<arch>-<UTC time>.json`, together with the airlock version and commit, hardware model, chip and OS, and without the hostname or any home path:
   - pre-spawn setup: p50 and p95 of `setup_ns` from `session.end` (CLI-PERF-002), warm and cold;
   - end-to-end delta to the agent's `exec` (a tiny agent that prints the wall clock as it starts, launched through `airlock run` and directly), and the whole-session delta of `airlock run --non-interactive -- /usr/bin/true` over `/usr/bin/true`, p50 and p95;
   - the same command under Docker, and under a Lima VM (macOS) or Firecracker (Linux) when available;
@@ -90,6 +90,7 @@ Terms used throughout:
   - idle RSS of the airlock process;
   - `cargo build` and `npm ci` of fixed offline fixtures with and without airlock;
   - on macOS, process-tracking cost and escape window under a fork storm.
+- [x] **REL-BENCH-005**: The README's benchmark table shall show the values of a `make bench` result committed as `bench/results/published/macos-arm64.json`: pre-spawn setup p50 and p95, the delta to the agent's `exec` at p50, the three added-latency p99s, and idle RSS.
 - [x] **REL-BENCH-003**: `make bench-check` shall exit non-zero when a result misses the HLD bars (pre-spawn setup p50 < 1.5 ms, added p99 latency < 1 ms, idle RSS < 15 MB), with bars relaxable by a factor given on the command line.
 - [x] **REL-BENCH-004**: CI shall run `make bench-check` with bars relaxed 3×, and the release checklist shall require a full-bar pass on the reference benchmark hardware.
 
@@ -111,5 +112,5 @@ Terms used throughout:
 
 ## Versioning
 
-- [x] **REL-VER-001**: Releases shall follow semantic versioning, starting at `v0.1.0`.
+- [x] **REL-VER-001**: Releases shall follow semantic versioning, starting at `v0.1.0`, and the workspace version shall equal the newest `CHANGELOG.md` entry.
 - [x] **REL-VER-002**: The policy file `version`, the audit record `v` and the extension-trait API shall be versioned independently of the binary, and the trait API shall be documented as unstable before 1.0.
