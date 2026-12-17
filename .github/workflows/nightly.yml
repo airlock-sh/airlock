@@ -1,0 +1,96 @@
+# Nightly: the suite on every supported distribution, and the compatibility suite against live
+# endpoints (REL-CI-004, REL-COMPAT-001/002).
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  distros:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12", "rockylinux:9", "fedora:latest", "archlinux:latest"]
+    container:
+      image: ${{ matrix.image }}
+      options: --privileged
+    steps:
+      - name: toolchain prerequisites
+        run: |
+          if command -v apt-get >/dev/null; then apt-get update && apt-get install -y curl gcc git make login passwd;
+          elif command -v dnf >/dev/null; then dnf install -y gcc git make shadow-utils util-linux;
+          elif command -v pacman >/dev/null; then pacman -Syu --noconfirm gcc git make shadow util-linux; fi
+          useradd -m tester
+      - uses: actions/checkout@v4
+      # The suite runs as a normal user, as developers run it: some tests check file ownership
+      # and refuse to run as root.
+      - name: test as a non-root user
+        run: |
+          chown -R tester "$GITHUB_WORKSPACE"
+          su - tester -c "curl -fsSL --proto '=https' https://sh.rustup.rs | sh -s -- -y --default-toolchain none && . \"\$HOME/.cargo/env\" && cd '$GITHUB_WORKSPACE' && cargo test --workspace --locked"
+
+  compat-live:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04, macos-15-intel, macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked -p airlock
+      # Tools the agent and MCP scenarios need that the runner images lack. A failed install
+      # leaves the scenario reported as "skip", not the job failed.
+      - name: install OpenClaw and uv
+        run: |
+          npm install -g openclaw || echo "openclaw not installed"
+          pipx install uv || echo "uv not installed"
+      # Claude Code's native installer puts it in ~/.local/bin, as on most developers' machines.
+      - name: install Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash || echo "Claude Code not installed"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # gh builds that trust only the Keychain need airlock's CA there, as a developer's first
+      # run offers. `airlock trust install` asks for the password in a dialog, which waits
+      # forever on a runner's unattended desktop, so trust the CA as admin instead (the runner
+      # images allow that without a prompt). Bounded: a hang fails this step, not the night.
+      - name: trust airlock's CA (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 2
+        continue-on-error: true
+        run: |
+          target/release/airlock trust refresh
+          sudo security add-trusted-cert -d -r trustRoot -p ssl \
+            -k /Library/Keychains/System.keychain "$HOME/.cache/airlock/trust/airlock-ca.pem"
+      # The workflow's own read-only token, for the `gh` and git-auth scenarios through the
+      # `github` credential entry. The agent only sees a placeholder, and the runner redacts the
+      # value from what it prints and writes.
+      - run: cargo xtask compat --mode live --out compat/results
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compat-live-${{ matrix.runner }}
+          path: compat/results
+
+  compat-report:
+    needs: compat-live
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: compat-live-*
+          path: compat/results
+          merge-multiple: true
+      - run: cargo xtask compat-report compat/results docs/compat.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compat-md
+          path: docs/compat.md

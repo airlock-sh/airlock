@@ -1,0 +1,188 @@
+# macOS Sandbox
+
+**EARS prefix:** `MAC` · **Crate:** `sandbox-macos` · **HLD:** System Design → macOS containment; Key Design Decisions (Option A, macOS trust)
+
+## Context and Design Philosophy
+
+This LLD turns a `ResolvedPolicy` (POL) into a **Seatbelt** (SBPL) profile and applies it to the agent before `exec`. It needs no root, no entitlements, no System Extension and no Endpoint Security. The profile is inherited by every descendant and cannot be removed.
+
+Guiding principles:
+
+1. **Deny by default.** `(deny default)`, then only what the base and the policy require.
+2. **Same meaning as Linux.** Seatbelt's extra expressiveness is used only to enforce POL semantics and to close macOS-only escape channels: LaunchServices, Apple Events, the pasteboard, the Keychain and preferences. Where Seatbelt *can't* match Linux, the gap is documented under *Platform Differences*.
+3. **Fail closed.** If generating, compiling or applying the profile fails, the session aborts.
+4. **Startup budget.** MAC's share is **≤ 500 µs on a warm cache**. Applying cached bytecode measured 14–23 µs, so the time is dominated by profile generation and the cache lookup. A cold cache costs about 5 ms, once per (policy, slot, OS build) combination.
+
+## Supported Platforms
+
+macOS 13 and later, on Apple Silicon and Intel. Older releases abort at startup. *Pending check:* whether Homebrew's current support tiers still include 13. If not, raise the floor to the oldest release Homebrew supports.
+
+## Measured Behavior (spike, macOS 15.6 arm64, 2026-12-10)
+
+| Behavior | Result |
+|---|---|
+| `sandbox_init` with SBPL text | **5.1–11.6 ms** per call. Compiling the profile dominates. |
+| `sandbox_compile_string`, then `sandbox_apply` | Compile about 3.7–5.6 ms, even for a 3-rule profile. **Applying cached bytecode: 14–23 µs.** |
+| A second `sandbox_apply` on top of the first (layering) | Fails (`-1`). Profiles cannot be layered. |
+| `KERN_PROCARGS2` on another same-uid process from inside the sandbox | **Succeeds** and returns its environment, even with explicit `sysctl-read` and `process-info* (target others)` denies. |
+| `(local ip "localhost:*")` bind and inbound rules | Also match `0.0.0.0`. A connection from the host's LAN address was accepted. Filtering inbound by remote address instead blocks `listen` entirely. |
+| `(remote tcp "localhost:P")` | Covers `127.0.0.1` and `::1`. Unlisted ports, external IPs and UDP are denied. |
+| Hard link of a protected file into a writable dir | Denied. |
+| `launchctl submit` | No job created and no side effect. |
+| `defaults write` to another domain | Denied. |
+| Signalling a process in a separately applied, identical profile | Denied: separate sessions are separate sandboxes. |
+| `getaddrinfo("localhost")` / an external name | Resolves / fails, as intended. |
+| xcrun shims (`/usr/bin/python3`, `git`, `cc`) | Fail until the Command Line Tools paths are granted. |
+
+## Session Slots and the Compiled-Profile Cache
+
+Compiling costs about 5 ms and profiles can't be layered. The budget can only be met if the **whole profile is identical across sessions**, so it can be compiled once and cached. Every value that would otherwise change per session is therefore tied to a **slot**:
+
+- **16 slots per user.** Slot `k` has:
+  - a lock file `<state dir>/slots/<k>.lock`, held with `flock` for the session's lifetime;
+  - a **stable proxy port**, chosen randomly in 49152–65535 when the slot is first used and persisted in `<state dir>/slots/ports.toml`;
+  - a **stable temp dir** `<state dir>/slots/<k>/tmp`, emptied at session start without following symlinks;
+  - a **slot marker file** `<state>/slots/<k>/marker-<install-nonce>`, created when the slot is claimed. Its read rule lets `sandbox_check` identify processes in this slot's sandbox (PROC). It must exist: `sandbox_check` reports every path that doesn't exist as denied, whatever the profile says. A sibling `<state>/slots/control` file, which no profile grants, guards against sandboxes that allow reading everything.
+- **Claiming a slot.** A session takes the lowest-numbered slot whose lock it can acquire **and** whose proxy port it can bind. If no slot qualifies, the session falls back to an ephemeral port, a per-session temp dir and an uncached compile (about 5 ms), and records a warning.
+- **The cache.** `<state dir>/sbcache/<profile_sha256>-<k>-<os_build>.sb.bin` holds the bytecode, alongside a SHA-256 of it. The key is the hash of the generated profile text, not the policy hash: the text also depends on airlock's own generator and on host facts (Homebrew prefix, Xcode, the user temp dir), so a policy-keyed entry would keep applying an old profile after an airlock upgrade or a host change. Hashing the text costs a few microseconds; it is generated every session anyway. Entries are about 5 KB and are not pruned. The state dir is a protected path (POL-PROT-002) and is integrity-checked (POL-LOC-005).
+  - If the hash doesn't match, or the cached bytecode fails to apply, airlock recompiles and replaces the entry.
+  - The key includes the OS build because the bytecode format is private and may change between releases.
+- **Pty device.** The session's pty slave path varies per session and can't be in a cached profile. The profile instead grants `/dev/tty` (the controlling-terminal alias) and `file-ioctl` on tty devices. File descriptors 0–2 are already open on the slave before the profile is applied. Seatbelt checks access when a file is opened, not on each read and write, so they keep working.
+- **Compile before fork.** Compiling happens in the supervisor, before `fork`. The child only calls `sandbox_apply` with ready bytecode, which is a single kernel call with no allocation. This keeps the post-fork child async-signal-safe (PROC).
+- **Private API fallback.** `sandbox_compile_string` and `sandbox_apply` are private, though they have been stable for years and Chromium uses them. They are resolved with `dlsym` at startup. If either is missing, MAC falls back to the public `sandbox_init` in the child: correct, but about 5 ms, and not async-signal-safe. A warning is recorded.
+
+The slot's proxy port is stable, so **EGR must authenticate every proxy client with a per-session token** (D1). A process left over from a crashed or earlier session in the same slot can reach the port but cannot use the proxy.
+
+## Profile Contents
+
+All paths are POL canonical forms, for example `/private/tmp`, not `/tmp`. Every string is emitted as an escaped SBPL literal.
+
+### Base operations (built-in)
+
+| Operation | Rule | Why |
+|---|---|---|
+| `process-fork` | allow | |
+| `process-exec`, `process-exec-interpreter` | allow on `read`/`write` grants and base read paths | Shebang scripts need `-interpreter`. |
+| `process-exec` of setuid/setgid binaries | deny: explicit literals for `/usr/bin/sudo`, `/usr/bin/su`, `/usr/bin/login`, `/usr/bin/newgrp`, `/usr/bin/at*`, `/usr/bin/crontab`, plus `(with-setuid)`-style filtering if the OS supports it | macOS has no `NO_NEW_PRIVS`. Parity with Linux, where setuid doesn't elevate. |
+| `signal` | allow `(target same-sandbox)` | Own tree only. Verified to exclude other sessions. |
+| `process-info*` | allow `(target self)` and `(target same-sandbox)` | `ps`, `top` and `pgrep` can't see outside processes, which is intended. This does **not** stop `KERN_PROCARGS2` (see Platform Differences). |
+| `file-read-metadata` | allow everywhere | Parity with Linux, where `stat` and `readlink` aren't mediated. |
+| `file-ioctl` | allow on `/dev/tty`, `/dev/ttys*`, `/dev/ptmx`, `/dev/null` | `tcsetattr`, `TIOCGWINSZ` on already-open fds. By default opening other terminals is still denied, because `ttys*` gets no `file-read-data` or `file-write-data`. |
+| `pseudo-tty` | deny, unless the user layer sets `[terminal] new_ptys = true`: then allow `pseudo-tty` and `file-read*`/`file-write*` on `/dev/ptmx` and `/dev/ttys[0-9]+` | New ptys inside the session (pexpect, node-pty, `script`) need to open the slave the agent created. A cached profile can't name it, so the switch grants every `ttys*`, which lets the agent open the developer's other terminals too: keystroke theft and output spoofing. Hence off by default and user-layer only (POL). |
+| `file-read-data` on the `/dev` directory itself | allow (`literal`, not `subpath`) | macOS `ttyname` lists `/dev` to map the terminal's `st_rdev` to a name; without it, `ttyname` fails with `EPERM` (Python `os.ttyname`, Node, interactive CLIs). The listing shows only device names, which `file-read-metadata` already exposes; opening the entries stays governed by the rules above. |
+| `system-socket` | allow | Required before any `socket()` call. |
+| `sysctl-read` | allow listed names only: `hw.ncpu`, `hw.activecpu`, `hw.physicalcpu`, `hw.logicalcpu`, `hw.memsize`, `hw.pagesize`, `hw.cachelinesize`, the `hw.optional.*` prefix, `hw.perflevel*` prefix, `machdep.cpu.*` prefix, `kern.osversion`, `kern.osrelease`, `kern.ostype`, `kern.osproductversion`, `kern.version`, `hw.machine` (both read by `uname(3)`, so by `uname` and Node's `os` module), `kern.argmax`, `kern.hostname`, `kern.boottime`, `kern.maxfilesperproc`, `sysctl.proc_translated`, `vm.footprint_suppressed_changed`, and three names libSystem reads at every process start: `hw.pagesize_compat` (without it the page size reads as 0 and the Rust runtime aborts), `kern.osvariant_status`, `machdep.ptrauth_enabled` (final list validated by REL) | CPU and OS detection (Rust, Go, Node). |
+| `user-preference-read` | allow | Library defaults. |
+| `user-preference-write` | **deny** (explicit) | Verified: blocks persistence through foreign preference domains. |
+| `ipc-posix-sem*` | allow | Python `multiprocessing` locks. |
+| `ipc-posix-shm*` | deny by default; allowed when the resolved policy sets `[ipc] posix_shm = true` | Parity with Linux `/dev/shm`. The project layer can't set it (POL). |
+| `mach-lookup` | allowlist (below) | |
+
+### Filesystem
+
+- **Grants by POL mode:**
+  - `read` → `file-read*` and `process-exec*`
+  - `write` → `file-read*`, `file-write*` and `process-exec*`
+- **Paths missing at session start are skipped**, matching LNX. A grant on a path that doesn't exist yet is inert for the whole session on both OSes. Without this rule, Seatbelt would honor it once the path appeared, and Linux would not.
+- **Base read grants:**
+  - the root directory itself (`(literal "/")`, not the tree): dyld opens it while starting every process
+  - `/usr`, `/bin`, `/sbin`, `/System`, `/Library/Apple`
+  - `/private/etc` entries (`hosts`, `passwd`, `group`, `localtime`, `ssl`, `resolv.conf`, `services`, `protocols`, `apache2/mime.types`; Python's `mimetypes` stats that file, then fails if it can't open it)
+  - `/private/var/db/timezone`, the dyld shared-cache paths
+  - `/opt/homebrew` (`/usr/local` on Intel)
+  - **Command Line Tools and Xcode:** `/Library/Developer/CommandLineTools`, `/private/var/db/xcode_select_link`, and the Xcode bundles: `/Applications/Xcode.app` if present, plus the bundle of the **selected** developer dir. Without these, the `/usr/bin/git`, `cc`, `clang` and `python3` shims fail.
+    - Xcode is often installed under another name: CI images use `Xcode_16.4.app`, betas are `Xcode-beta.app`, the Xcodes app installs `Xcode-16.2.0.app`. With such a bundle selected, `xcrun` can't load `libxcrun.dylib` unless that bundle is granted, so every compile fails.
+    - The selected developer dir is the inherited `DEVELOPER_DIR` (from the CLI's environment snapshot) and the target of `/private/var/db/xcode_select_link`, which `xcode-select -s` sets. Each is resolved to its canonical path, and the grant is the nearest ancestor named `*.app` that contains `Contents/Developer`. A path with no such ancestor (the Command Line Tools, or anything else) adds nothing, so `DEVELOPER_DIR` can't widen the profile beyond an Xcode bundle.
+- **Base write grants:** `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/tty`, and the slot temp dir (`TMPDIR`). Also the per-user Darwin temp and cache dirs (`confstr(_CS_DARWIN_USER_TEMP_DIR)` and `_CS_DARWIN_USER_CACHE_DIR`), redirected per slot by setting `TMPDIR` and documented. If redirecting isn't possible, these grants are an open item for the REL matrix.
+- **Explicit trailing denies** for protected paths (`file-read*`, `file-write*`) and persistence paths (`file-write*`, `file-link`). These are redundant with POL's nesting rules on purpose, as defense in depth, and they win because they come last. Three grants follow them, because they must override a deny:
+  - the slot temp dir;
+  - the slot marker read rule;
+  - the `new_ptys` grants.
+
+  The slot dir lives inside the state dir, and POL protects the whole state dir. A slot grant placed before that deny would be shadowed, leaving `TMPDIR` unwritable and the marker unreadable.
+- **xcrun's tool-path cache.** `/private/var/folders` stays denied, except `file-read*` on exactly `<canonical Darwin user temp dir>/xcrun_db` (`confstr(_CS_DARWIN_USER_TEMP_DIR)`). The first `confstr` in a process costs 0.6–1.1 ms (libSystem's dirhelper), so the result is cached in `<state dir>/darwin-user-temp` and revalidated each session with one `lstat`: a directory owned by the user, not a symlink, under `/private/var/folders`. An invalid or missing cache is resolved again and rewritten. Without it every `git`/`clang` shim run through xcrun fails to read its cache and tries to rewrite it. Writing stays denied: the cache maps tool names to paths, so a writable cache would let the agent redirect later `xcrun` lookups outside the sandbox.
+- **No-log denies.** `(with no-log)` on known-noisy denials (`/private/var/folders` probes, Spotlight metadata, preference probes, and libSystem's startup probes: `/dev/dtracehelper`, `kern.bootargs`, `security.mac.lockdown_mode_state`, `hw.ephemeral_storage`) keeps `sandboxd`/`logd` cost out of hot paths.
+
+### Network
+
+- **Outbound:**
+  - `(remote tcp "localhost:<slot proxy port>")`
+  - `(remote tcp "localhost:<p>")` for each `network.loopback_ports` entry
+  - `(remote unix-socket (path-literal …))` for each `network.unix_sockets` entry
+  - `(remote unix-socket (subpath <write grant>))` for each write grant
+
+  TCP only, never `remote ip`, because `remote ip` also matches UDP.
+- **Bind and inbound:** `(local tcp "localhost:*")` and `(local unix-socket (subpath <write grant>))`. Seatbelt can't stop a wildcard bind (Platform Differences).
+- **DNS denies:** no `mach-lookup` for `com.apple.dnssd.service` or `com.apple.SystemConfiguration.DNSConfiguration`, and an explicit deny on the `/private/var/run/mDNSResponder` socket. `localhost` resolves through `/etc/hosts` (verified). External names fail, so the proxy resolves them.
+
+### Mach services
+
+**Allowlist** (exact list in specs; validated by REL):
+
+| Service | Why |
+|---|---|
+| `com.apple.system.opendirectoryd.libinfo`, `com.apple.system.opendirectoryd.membership` | user and group lookup |
+| `com.apple.system.notification_center`, `com.apple.system.logger`, `com.apple.logd` | notifications, logging |
+| `com.apple.trustd`, `com.apple.trustd.agent` | certificate evaluation for Security.framework clients |
+| `com.apple.cfprefsd.daemon`, `com.apple.cfprefsd.agent` | preference reads (writes are denied separately) |
+| `com.apple.FSEvents` | file watchers: chokidar, watchman, `notify` |
+| `com.apple.SystemConfiguration.configd` | network reachability and proxy configuration reads |
+
+**Never allowed:**
+
+| Service | Why |
+|---|---|
+| `com.apple.coreservices.launchservicesd`, `com.apple.coreservices.appleevents`, `com.apple.lsd.*` | `open -a`, Apple Events: code would run outside the sandbox |
+| `com.apple.pasteboard.1` | Clipboard |
+| `com.apple.SecurityServer` and securityd XPC | Keychain |
+| `com.apple.windowserver.*`, `com.apple.tccd` | GUI, TCC |
+| `com.apple.dnssd.service`, `com.apple.SystemConfiguration.DNSConfiguration` | Direct DNS |
+
+`launchctl submit` and `bootstrap` were verified ineffective inside the profile. This is kept as a regression test, because launchd's control path doesn't go through `mach-lookup`.
+
+## Platform Differences (macOS weaker than Linux)
+
+| Behavior | macOS | Mitigation |
+|---|---|---|
+| Wildcard bind and inbound LAN connections | **Allowed.** Seatbelt can't restrict to loopback. | Documented (D3). Linux rewrites wildcard binds to loopback. |
+| Reading other same-uid processes' environment (`KERN_PROCARGS2`) | **Allowed.** No Seatbelt control. | Documented (D2). CRED warns when a managed secret appears in an ancestor's environment, and supports non-environment secret sources. The supervisor zeroes its own initial environment strings (PROC). |
+| `/proc/<pid>/environ` equivalent closed | n/a | — |
+
+## Decisions & Alternatives
+
+| Decision | Chosen | Alternatives Considered | Rationale |
+|----------|--------|------------------------|-----------|
+| Startup | 16 slots, a compiled-bytecode cache keyed by (profile text hash, slot, OS build), compile before fork, apply in the child (D1) | `sandbox_init` per session (~5 ms); layering profiles (fails) | Only a session-invariant profile can be cached, and applying the cache takes ~20 µs. |
+| Private APIs | `sandbox_compile_string`/`sandbox_apply` via `dlsym`, with a `sandbox_init` fallback | Public API only | The public API breaks the budget by about 3×. Fallback keeps correctness if the symbols disappear. |
+| Base stance | `(deny default)`, an explicit base-operation table, mach allowlist | `(allow default)` with denies | Mach services and IPC are an open-ended escape surface. |
+| Network filter type | `remote tcp` | `remote ip` | `ip` also matches UDP. Parity with Linux's "no UDP". |
+| Missing-path grants | Skipped (inert), same as Linux | Honored when created | Parity. |
+| Setuid | Exec denied for known setuid binaries | Allow | No `NO_NEW_PRIVS` on macOS. |
+| Pty | `/dev/tty` + ioctl on ttys; no new ptys | Grant `/dev/ttys*` | A cached profile can't name the session slave. Opening other terminals is denied. |
+| Shared memory | `ipc-posix-sem` allowed, `-shm` opt-in | Allow both | Parity with Linux `/dev/shm`. Semaphores carry no data. |
+
+## Open Questions & Future Decisions
+
+### Resolved
+1. ✅ Compile cost: measured; slot cache adopted (D1).
+2. ✅ `KERN_PROCARGS2`: not blockable; documented, with mitigations in CRED and PROC (D2).
+3. ✅ Loopback ports: `network.loopback_ports` on both OSes (D6).
+4. ✅ Hard links, `launchctl`, `defaults`, cross-session signals: verified blocked.
+5. ✅ New ptys: the user-layer `[terminal] new_ptys` switch (LNX Open Question 1 option b), off by default (2026-12-12).
+6. ✅ Darwin per-user temp dir: `TMPDIR` redirection covers the toolchains; the only reader that ignores it is xcrun, which gets read-only access to its cache file (2026-12-12).
+
+### Open
+1. **Darwin per-user cache dir** (`confstr(_CS_DARWIN_USER_CACHE_DIR)`, `…/C`): no listed toolchain needs it so far (REL matrix).
+
+### Deferred
+1. Filesystem-denial auditing via a filtered `log stream` (AUD Deferred 1).
+
+## References
+
+- HLD: macOS containment; Key Design Decisions
+- POL: modes, canonicalization, protected/persistence, `network.loopback_ports`
+- LNX: parity counterparts
+- PROC: slot marker use in cleanup, environment zeroing, spawn contract
+- EGR: slot proxy port + per-session token (D1 obligation)
+- CRED: ancestor-environment warning and non-env secret sources (D2 obligation)
+- Spike sources: session scratchpad `macspike/` (harness `sbx.c`, `cache.c`, `stack.c`, `procenv.c`)

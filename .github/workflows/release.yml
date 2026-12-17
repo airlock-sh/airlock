@@ -1,0 +1,321 @@
+# Releases: v* tags on protected main only, behind the `release` environment's manual approval
+# (REL-SIGN-004). Builds every target (REL-BLD-001..004), signs and notarizes macOS
+# (REL-SIGN-001), signs every artifact with minisign (REL-SIGN-002), attests provenance
+# (REL-SIGN-003), publishes, updates the Homebrew tap (REL-INST-001), then installs the published
+# release with install.sh and smoke-tests it (REL-CI-005).
+#
+# Started by hand (workflow_dispatch), it is a dry run (REL-CI-006): every build, check and
+# archive, then a smoke test of the archives; no environment, no secrets, nothing signed (macOS
+# ad hoc), attested or published. Steps that need a secret or publish run on tag pushes only.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  guard:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: the tag must be on main
+        run: |
+          git fetch origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+  linux:
+    needs: guard
+    # A dry run skips the guard.
+    if: always() && (needs.guard.result == 'success' || needs.guard.result == 'skipped')
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: build (static, reproducible)
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$PWD=/airlock --remap-path-prefix=$HOME/.cargo=/cargo"
+          cross build --release --locked --target ${{ matrix.target }} -p airlock
+      - name: check the binary is static
+        run: |
+          f=target/${{ matrix.target }}/release/airlock
+          file "$f" | tee /dev/stderr | grep -E "static-pie linked|statically linked"
+      - run: cargo xtask size-check --linux target/${{ matrix.target }}/release/airlock
+      - name: debug symbols
+        run: |
+          d=target/${{ matrix.target }}/release
+          if [ -f "$d/airlock.dwp" ]; then cp "$d/airlock.dwp" "airlock-${{ matrix.target }}.debug"; else cp "$d/deps/airlock-"*.dwp "airlock-${{ matrix.target }}.debug" 2>/dev/null || touch "airlock-${{ matrix.target }}.debug"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/airlock
+            airlock-${{ matrix.target }}.debug
+
+  macos:
+    needs: guard
+    if: always() && (needs.guard.result == 'success' || needs.guard.result == 'skipped')
+    runs-on: macos-15
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: build both architectures
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export RUSTFLAGS="--remap-path-prefix=$PWD=/airlock --remap-path-prefix=$HOME/.cargo=/cargo"
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$t" -p airlock
+          done
+          lipo -create -output airlock target/aarch64-apple-darwin/release/airlock target/x86_64-apple-darwin/release/airlock
+          mkdir airlock.dSYM-all
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cp -R "target/$t/release/airlock.dSYM" "airlock.dSYM-all/airlock-$t.dSYM"
+          done
+          tar -czf airlock-universal2-apple-darwin.dSYM.tar.gz airlock.dSYM-all
+      - name: only system libraries
+        run: |
+          # Dependency lines are indented; a universal binary has one header line per slice.
+          otool -L airlock | grep -E '^[[:space:]]' | awk '{print $1}' | tee /dev/stderr \
+            | grep -vE '^(/usr/lib/|/System/Library/)' && exit 1 || true
+      - run: cargo xtask size-check --universal2 airlock
+      - name: ad-hoc signature (dry run)
+        if: github.event_name != 'push'
+        run: codesign --sign - --force airlock && codesign --verify --strict airlock
+      - name: codesign with the Developer ID Application certificate
+        if: github.event_name == 'push'
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          kc=$RUNNER_TEMP/release.keychain-db
+          security create-keychain -p "" "$kc"
+          security set-keychain-settings "$kc"
+          security unlock-keychain -p "" "$kc"
+          echo "$APPLE_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$kc"
+          security list-keychains -d user -s "$kc"
+          # The certificate carries the enrolled developer's name; find it rather than name it.
+          id=$(security find-identity -v -p codesigning "$kc" | awk '/Developer ID Application/ {print $2; exit}')
+          [ -n "$id" ] || { echo "no Developer ID Application identity in the certificate"; exit 1; }
+          codesign --sign "$id" \
+            --options runtime --timestamp --identifier sh.airlock.airlock --force airlock
+          codesign --verify --strict --verbose=2 airlock
+          codesign -dv airlock 2>&1 | grep -qx "TeamIdentifier=$APPLE_TEAM_ID" \
+            || { echo "signed with a certificate from another team"; exit 1; }
+      - name: notarize and staple
+        if: github.event_name == 'push'
+        env:
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          echo "$APPLE_NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          ditto -c -k airlock airlock.zip
+          xcrun notarytool submit airlock.zip --key "$RUNNER_TEMP/notary.p8" \
+            --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER" --wait
+          # A bare Mach-O can't hold a ticket; stapling applies where supported, and Gatekeeper
+          # checks the notarization online otherwise.
+          xcrun stapler staple airlock || true
+          spctl --assess --type execute --verbose airlock
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-universal2-apple-darwin
+          path: |
+            airlock
+            airlock-universal2-apple-darwin.dSYM.tar.gz
+
+  publish:
+    needs: [linux, macos]
+    if: always() && needs.linux.result == 'success' && needs.macos.result == 'success'
+    runs-on: ubuntu-24.04
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - run: cargo about generate about.hbs > THIRD_PARTY_LICENSES.html
+      - name: install nfpm (pinned, checksum-verified)
+        env:
+          NFPM_VERSION: 2.49.2
+          NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+        run: |
+          f=nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz
+          curl -fsSLO "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/$f"
+          echo "$NFPM_SHA256  $f" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/nfpm" && tar -xzf "$f" -C "$RUNNER_TEMP/nfpm" nfpm
+          echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
+      - name: archives
+        run: |
+          mkdir out
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl universal2-apple-darwin; do
+            s=$(mktemp -d)
+            if [ "$t" = universal2-apple-darwin ]; then cp dist/bin-$t/airlock "$s/"; else cp dist/bin-$t/target/$t/release/airlock "$s/"; fi
+            chmod 755 "$s/airlock"
+            cp LICENSE NOTICE THIRD_PARTY_LICENSES.html "$s/"
+            tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
+              -czf "out/airlock-$t.tar.gz" -C "$s" .
+          done
+          cp dist/bin-*/airlock-*.debug out/ 2>/dev/null || true
+          cp dist/bin-universal2-apple-darwin/airlock-universal2-apple-darwin.dSYM.tar.gz out/
+          # Served at releases/latest/download/install.sh (REL-INST-008).
+          cp install.sh out/
+          # .deb and .rpm from the same binaries (REL-INST-009..011). A dry run has no tag, so
+          # it packages the workspace version.
+          tag=$GITHUB_REF_NAME
+          case $tag in v[0-9]*) ;; *) tag=v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1) ;; esac
+          sh packaging/build-packages.sh "$tag" \
+            dist/bin-x86_64-unknown-linux-musl/target/x86_64-unknown-linux-musl/release/airlock \
+            dist/bin-aarch64-unknown-linux-musl/target/aarch64-unknown-linux-musl/release/airlock \
+            out
+          (cd out && sha256sum * > SHA256SUMS)
+      - name: upload the archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: out
+      - name: minisign
+        if: github.event_name == 'push'
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          sudo apt-get install -y minisign
+          echo "$MINISIGN_KEY" > "$RUNNER_TEMP/minisign.key"
+          for f in out/*; do
+            echo "$MINISIGN_PASSWORD" | minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$f" -t "airlock ${GITHUB_REF_NAME} $(basename "$f")"
+          done
+          ls out/SHA256SUMS out/SHA256SUMS.minisig out/*.tar.gz.minisig
+      - name: provenance attestation
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            out/*.tar.gz
+            out/*.deb
+            out/*.rpm
+      - name: gh release create
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file CHANGELOG.md out/*
+      - name: update the Homebrew tap (airlock-sh/homebrew-tap)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          sed -e "s/@VERSION@/$v/g" \
+              -e "s/@SHA_MAC@/$(grep ' airlock-universal2-apple-darwin.tar.gz$' out/SHA256SUMS | cut -d' ' -f1)/" \
+              -e "s/@SHA_LINUX_X86_64@/$(grep ' airlock-x86_64-unknown-linux-musl.tar.gz$' out/SHA256SUMS | cut -d' ' -f1)/" \
+              -e "s/@SHA_LINUX_AARCH64@/$(grep ' airlock-aarch64-unknown-linux-musl.tar.gz$' out/SHA256SUMS | cut -d' ' -f1)/" \
+              packaging/homebrew/airlock.rb > airlock.rb
+          gh repo clone airlock-sh/homebrew-tap tap
+          mkdir -p tap/Formula && cp airlock.rb tap/Formula/airlock.rb
+          cd tap && git checkout -b "airlock-$v" && git add Formula/airlock.rb \
+            && git -c user.name=hmalladi3 -c user.email=hmalladi3@users.noreply.github.com commit -m "airlock $v" \
+            && git push origin "airlock-$v" && gh pr create --fill
+
+  # After publishing: install the release with install.sh and run a smoke session.
+  smoke:
+    needs: publish
+    if: github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, install: true }
+          - { runner: ubuntu-22.04, install: true }
+          - { runner: macos-15, install: true }
+          - { runner: macos-26, install: true }
+          # The published .deb and .rpm (REL-CI-007).
+          - { runner: ubuntu-24.04, package: deb }
+          - { runner: ubuntu-24.04-arm, package: deb }
+          - { runner: ubuntu-24.04, package: rpm }
+          - { runner: ubuntu-24.04-arm, package: rpm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.install
+        run: sh install.sh --version "$GITHUB_REF_NAME"
+      - if: matrix.install
+        run: ~/.local/bin/airlock version
+      - if: matrix.install
+        run: ~/.local/bin/airlock doctor
+      - if: matrix.install
+        run: cd "$(mktemp -d)" && ~/.local/bin/airlock run --non-interactive -- /bin/sh -c 'echo inside airlock'
+      - name: install the published ${{ matrix.package }}
+        if: matrix.package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" -D pkgs -p '*.deb' -p '*.rpm' -p SHA256SUMS
+          sh packaging/smoke-package.sh pkgs ${{ matrix.package }}
+
+  # Dry run: unpack the archives the run just built and smoke-test them on each OS.
+  smoke-archives:
+    needs: publish
+    if: always() && needs.publish.result == 'success' && github.event_name != 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, archive: airlock-x86_64-unknown-linux-musl.tar.gz }
+          - { runner: ubuntu-22.04, archive: airlock-x86_64-unknown-linux-musl.tar.gz }
+          - { runner: ubuntu-24.04-arm, archive: airlock-aarch64-unknown-linux-musl.tar.gz }
+          - { runner: macos-26, archive: airlock-universal2-apple-darwin.tar.gz }
+          - { runner: macos-15, archive: airlock-universal2-apple-darwin.tar.gz }
+          - { runner: macos-15-intel, archive: airlock-universal2-apple-darwin.tar.gz }
+          # The .deb and .rpm (REL-CI-007).
+          - { runner: ubuntu-24.04, package: deb }
+          - { runner: ubuntu-24.04-arm, package: deb }
+          - { runner: ubuntu-24.04, package: rpm }
+          - { runner: ubuntu-24.04-arm, package: rpm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      # Check out before downloading: checkout cleans the workspace.
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: install the ${{ matrix.package }}
+        if: matrix.package
+        run: sh packaging/smoke-package.sh dist ${{ matrix.package }}
+      - name: checksum, unpack, run
+        if: matrix.archive
+        run: |
+          cd dist
+          grep " ${{ matrix.archive }}$" SHA256SUMS | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -)
+          mkdir bin && tar -xzf "${{ matrix.archive }}" -C bin
+          bin/airlock version
+          bin/airlock doctor
+          cd "$(mktemp -d)" && "$GITHUB_WORKSPACE/dist/bin/airlock" run --non-interactive -- /bin/sh -c 'echo inside airlock'

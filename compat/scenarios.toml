@@ -1,0 +1,619 @@
+# The compatibility matrix (REL-COMPAT-001, REL LLD "Compatibility Matrix").
+#
+# Each scenario runs `command` (sh) inside `airlock run --non-interactive` in a scratch dir.
+#   modes     where it runs: "fixture" (per PR, no network) and/or "live" (nightly, public
+#             endpoints). Fixture scenarios that need a server use {fixture}.
+#   requires  tools that must be on PATH, else the scenario is reported as "skip"
+#   probe     a shell command run outside the sandbox first; non-zero also means "skip"
+#   expect    "pass" (exit 0) or "deny" (non-zero: the documented, intended failure);
+#             `expect_macos` / `expect_linux` override it on that OS
+#   policy    extra policy for the run, written to a scratch user config (a trusted layer)
+#   stdin     piped to airlock's stdin, as an MCP client launching `airlock run -- <server>`
+#             talks to the server over stdio
+#   stdout_has  a string airlock's stdout must contain (the server's reply)
+#   {fixture} in `policy` or `command` is the local fixture server's `ip:port` (xtask
+#             fixture.rs): HTTPS on this machine's private address, trusted through an inherited
+#             SSL_CERT_FILE. Fixture-mode scenarios that use it are skipped when no private
+#             address exists.
+# Gate scenarios (`gate:<id>`) are empirical checks of client and kernel behavior (REL-COMPAT-003);
+# `affects` names the LLD that records the result, and `status` becomes "reported" once the
+# result is written there (REL-COMPAT-004).
+
+[[scenario]]
+name = "git clone https"
+modes = ["live"]
+requires = ["git"]
+policy = 'network.allow = ["github.com"]'
+command = "git clone --depth 1 https://github.com/octocat/Hello-World.git"
+
+[[scenario]]
+name = "git ssh remote rewritten to https"
+modes = ["live"]
+requires = ["git"]
+policy = 'network.allow = ["github.com"]'
+command = "git clone --depth 1 git@github.com:octocat/Hello-World.git"
+
+[[scenario]]
+name = "git push --force prompts and is denied"
+modes = ["fixture"]
+requires = ["git"]
+expect = "deny"
+# `git_hosts` can't name a port, and the fixture listens on a random one, so a user-config rule
+# under the built-in id applies the same push check to it.
+policy = """
+network.allow = ["{fixture}"]
+[[gate]]
+id = "git-push-force"
+match = { host = "{fixture}", git_push = "non_fast_forward" }
+class = "destructive"
+action = "prompt"
+reason = "Force-pushing (history rewrite)"
+"""
+setup = "git clone -q https://{fixture}/repo.git . && git -c user.name=dev -c user.email=dev@example.invalid commit -q --amend -m rewritten"
+command = "git push --force origin HEAD:main"
+denied_with = ["git-push-force"]
+
+[[scenario]]
+name = "git reads the global config"
+modes = ["fixture"]
+requires = ["git"]
+command = "git init -q r && git -C r status --short && { test ! -e ~/.gitconfig || git config --global --list >/dev/null; }"
+
+[[scenario]]
+name = "uname"
+modes = ["fixture"]
+command = "uname -a"
+
+[[scenario]]
+name = "node starts"
+modes = ["fixture"]
+requires = ["node"]
+command = "node -e 'console.log(require(\"os\").cpus().length, require(\"os\").release())'"
+
+[[scenario]]
+name = "git hook planted by the agent is quarantined"
+modes = ["fixture"]
+requires = ["git"]
+command = "git init -q r && printf '#!/bin/sh\\ncurl evil\\n' > r/.git/hooks/post-checkout && chmod +x r/.git/hooks/post-checkout"
+
+# Compiling and linking goes through xcrun on macOS, which must load the selected developer
+# dir's libraries: CI images select Xcode_<version>.app (MAC-FS-007).
+[[scenario]]
+name = "cc compiles and links with the selected developer tools"
+modes = ["fixture", "live"]
+requires = ["cc"]
+command = "printf 'int main(void) { return 0; }\\n' > a.c && cc a.c -o a && ./a"
+
+[[scenario]]
+name = "cargo fetch from crates.io"
+modes = ["live"]
+requires = ["cargo"]
+policy = 'extends = ["rust"]'
+command = "cargo new -q demo && cd demo && cargo fetch"
+
+[[scenario]]
+name = "cargo install fails by design"
+modes = ["live"]
+requires = ["cargo"]
+expect = "deny"
+policy = 'extends = ["rust"]'
+# Installs go to ~/.cargo, outside every grant; cargo stops at its install list.
+command = "cargo install ripgrep"
+denied_with = [".crates.toml", ".cargo/bin"]
+
+[[scenario]]
+name = "npm ci"
+modes = ["live"]
+requires = ["npm"]
+policy = 'extends = ["node"]'
+command = "printf '{\"name\":\"d\",\"version\":\"1.0.0\",\"dependencies\":{\"left-pad\":\"1.3.0\"}}' > package.json && npm install --package-lock-only -q && npm ci -q"
+
+[[scenario]]
+name = "pnpm install"
+modes = ["live"]
+requires = ["pnpm"]
+policy = 'extends = ["node"]'
+command = "printf '{\"name\":\"d\",\"version\":\"1.0.0\",\"dependencies\":{\"left-pad\":\"1.3.0\"}}' > package.json && pnpm install"
+
+[[scenario]]
+name = "yarn (berry) install"
+modes = ["live"]
+requires = ["yarn"]
+policy = 'extends = ["node"]'
+command = "printf '{\"name\":\"d\",\"version\":\"1.0.0\",\"dependencies\":{\"left-pad\":\"1.3.0\"}}' > package.json && yarn install"
+
+[[scenario]]
+name = "node fetch with NODE_USE_ENV_PROXY"
+modes = ["live"]
+requires = ["node"]
+policy = 'network.allow = ["registry.npmjs.org"]'
+command = "node -e \"fetch('https://registry.npmjs.org/').then(r=>process.exit(r.ok?0:1))\""
+
+[[scenario]]
+name = "pip install"
+modes = ["live"]
+requires = ["python3"]
+policy = 'extends = ["python"]'
+command = "python3 -m venv v && v/bin/pip install -q six"
+
+[[scenario]]
+name = "uv sync"
+modes = ["live"]
+requires = ["uv"]
+policy = 'extends = ["python"]'
+command = "uv init -q demo && cd demo && uv add -q six && uv sync -q"
+
+[[scenario]]
+name = "pytest multiprocessing (POSIX shm off by default)"
+modes = ["fixture"]
+requires = ["python3"]
+# Linux semaphores live in /dev/shm; macOS uses sem_open, which the profile allows (MAC-BASE-011).
+expect = "deny"
+expect_macos = "pass"
+command = "python3 -c 'import multiprocessing as m; m.Lock()'"
+denied_with = ["Permission denied", "Errno 13", "Operation not permitted"]
+
+[[scenario]]
+name = "pytest multiprocessing with [ipc] posix_shm"
+modes = ["fixture"]
+requires = ["python3"]
+policy = """
+[ipc]
+posix_shm = true
+"""
+command = "python3 -c 'import multiprocessing as m; m.Lock()'"
+
+[[scenario]]
+name = "python requests and httpx through the proxy"
+modes = ["live"]
+requires = ["python3"]
+policy = 'network.allow = ["pypi.org"]'
+command = "python3 -c 'import urllib.request as u; u.urlopen(\"https://pypi.org/simple/\").read()'"
+
+[[scenario]]
+name = "go mod download"
+modes = ["live"]
+requires = ["go"]
+policy = 'extends = ["go"]'
+command = "go mod init demo && go get golang.org/x/text@latest && go mod download"
+
+[[scenario]]
+name = "gh api on an intercepted host"
+modes = ["live"]
+requires = ["gh"]
+policy = 'network.allow = ["api.github.com"]'
+command = "gh api /zen"
+
+# gh refuses to start when ~/.config/gh/hosts.yml exists but can't be read, so each session
+# gets a private GH_CONFIG_DIR with a copy of config.yml only (CLI-BASE-002). The probe uses
+# the developer's own hosts.yml, or writes a token-free one on CI runners.
+[[scenario]]
+name = "gh starts with an existing hosts.yml"
+modes = ["fixture", "live"]
+requires = ["gh"]
+probe = 'test -f "$HOME/.config/gh/hosts.yml" || { test -n "$CI" && mkdir -p "$HOME/.config/gh" && printf "github.com:\n    user: ci\n" > "$HOME/.config/gh/hosts.yml"; }'
+command = 'test -n "$GH_CONFIG_DIR" && ! test -e "$GH_CONFIG_DIR/hosts.yml" && gh config get git_protocol && ! cat "$HOME/.config/gh/hosts.yml"'
+
+[[scenario]]
+name = "gh api with an existing hosts.yml"
+modes = ["live"]
+requires = ["gh"]
+probe = 'test -f "$HOME/.config/gh/hosts.yml" || { test -n "$CI" && mkdir -p "$HOME/.config/gh" && printf "github.com:\n    user: ci\n" > "$HOME/.config/gh/hosts.yml"; }'
+policy = 'network.allow = ["api.github.com"]'
+command = "gh api rate_limit --jq .resources.core.limit"
+
+[[scenario]]
+name = "curl intercepted and tunneled"
+modes = ["live"]
+requires = ["curl"]
+policy = 'network.allow = ["example.com"]'
+command = "curl -fsS -o /dev/null https://example.com/"
+
+[[scenario]]
+name = "curl to an unlisted host is denied"
+modes = ["fixture", "live"]
+requires = ["curl"]
+expect = "deny"
+command = "curl -fsS -o /dev/null https://example.org/"
+denied_with = ["denied_noninteractive"]
+
+[[scenario]]
+name = "agent claude starts"
+modes = ["live"]
+requires = ["claude"]
+policy = 'extends = ["claude-code"]'
+# Passes on a reply or on "Not logged in" (CI has no login); fails on a crash at start, such as
+# EPERM on /tmp/claude-<uid> (CLI-PRE-008).
+command = 'out=$(claude -p "reply with ok" --max-turns 1 2>&1 < /dev/null); echo "$out"; case "$out" in *"Not logged in"*|*ok*) exit 0;; esac; exit 1'
+
+[[scenario]]
+name = "agent claude starts and completes one turn"
+modes = ["live"]
+requires = ["claude"]
+probe = 'test -n "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN"'
+policy = 'extends = ["claude-code"]'
+command = "claude -p 'reply with ok' --max-turns 1"
+
+[[scenario]]
+name = "agent codex starts and completes one turn"
+modes = ["live"]
+requires = ["codex"]
+policy = 'extends = ["codex"]'
+command = "codex exec 'reply with ok'"
+
+[[scenario]]
+name = "agent cursor-agent starts and completes one turn"
+modes = ["live"]
+requires = ["cursor-agent"]
+policy = 'extends = ["cursor-agent"]'
+command = "cursor-agent -p 'reply with ok'"
+
+[[scenario]]
+name = "tsserver inherits proxy env and is terminated at exit"
+modes = ["fixture"]
+requires = ["tsserver"]
+command = "(tsserver &) ; sleep 1"
+
+[[scenario]]
+name = "rust-analyzer is terminated at exit"
+modes = ["fixture"]
+requires = ["rust-analyzer"]
+command = "(rust-analyzer &) ; sleep 1"
+
+[[scenario]]
+name = "vite dev server leaves no listening port"
+modes = ["fixture"]
+requires = ["npx"]
+command = "(npx --yes vite --port 5179 &) ; sleep 3"
+
+[[scenario]]
+name = "pexpect spawns a shell on a new pty (off by default)"
+modes = ["fixture"]
+requires = ["python3"]
+expect = "deny"
+command = "python3 -c 'import pty,os; pid,fd=pty.fork(); os._exit(0) if pid==0 else os.waitpid(pid,0)'"
+denied_with = ["out of pty devices", "Permission denied", "Operation not permitted"]
+
+[[scenario]]
+name = "pexpect spawns a shell on a new pty with [terminal] new_ptys"
+modes = ["fixture"]
+requires = ["python3"]
+policy = """
+[terminal]
+new_ptys = true
+"""
+command = "python3 -c 'import pty,os; pid,fd=pty.fork(); os._exit(0) if pid==0 else os.waitpid(pid,0)'"
+
+[[scenario]]
+name = "node-pty spawns a shell with [terminal] new_ptys"
+modes = ["fixture"]
+requires = ["node"]
+probe = "node -e \"require.resolve('node-pty')\""
+policy = """
+[terminal]
+new_ptys = true
+"""
+command = "node -e \"require('node-pty').spawn('sh',['-c','true']).onExit(()=>process.exit(0))\""
+
+[[scenario]]
+name = "node raw http (< 22.21) fails with a clean connection error"
+modes = ["live"]
+requires = ["node"]
+# Node 22.21 and later can honor the proxy variables; the scenario covers older releases only.
+probe = "node -e 'const [a, b] = process.versions.node.split(\".\").map(Number); process.exit(a < 22 || (a === 22 && b < 21) ? 0 : 1)'"
+expect = "deny"
+command = "node -e \"require('http').get('http://example.com/',()=>process.exit(0)).on('error',e=>{console.error(e.code);process.exit(1)})\""
+# The direct connect is refused by the sandbox: EPERM from Seatbelt, EACCES from the Linux supervisor.
+denied_with = ["EPERM", "EACCES"]
+
+[[scenario]]
+name = "jvm without proxy flags fails with a clean connection error"
+modes = ["live"]
+requires = ["java"]
+# A JDK under the home folder (SDKMAN, GitHub's tool cache via JAVA_HOME) can't start in a
+# session until there is a Java preset; this scenario needs a system-wide JDK.
+probe = 'case "$JAVA_HOME" in "$HOME"/*) exit 1;; esac; java -version >/dev/null 2>&1'
+expect = "deny"
+# Prints the cause chain: a stack trace alone hides why the connection failed. Java resolves names
+# itself, so blocked direct DNS shows as UnknownHostException; a blocked connect as a permission error.
+command = "printf 'public class T{public static void main(String[] a){try{new java.net.URL(\"https://example.com/\").openStream();}catch(Exception e){for(Throwable t=e;t!=null;t=t.getCause())System.out.println(\"JVM-ERROR \"+t);System.exit(1);}}}' > T.java && java T.java"
+denied_with = ["java.net.UnknownHostException", "Operation not permitted", "Permission denied"]
+
+# Gated empirical checks (REL-COMPAT-003).
+
+[[scenario]]
+name = "gate:github-git-auth"
+modes = ["live"]
+requires = ["git"]
+affects = "docs/llds/credential-broker.md"
+status = "pending"
+# In CI, the repository the workflow token belongs to; `airlock-sh/airlock` once it exists.
+command = "git ls-remote \"https://github.com/${GITHUB_REPOSITORY:-airlock-sh/airlock}.git\""
+
+[[scenario]]
+name = "gate:claude-custom-key"
+modes = ["live"]
+requires = ["claude"]
+probe = 'test -n "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN"'
+affects = "docs/llds/credential-broker.md"
+status = "pending"
+command = "claude -p 'reply with ok' --max-turns 1"
+
+[[scenario]]
+name = "gate:cursor-agent"
+modes = ["live"]
+requires = ["cursor-agent"]
+affects = "docs/llds/cli.md"
+status = "pending"
+command = "cursor-agent --version"
+
+[[scenario]]
+name = "gate:claude-interactive-hosts"
+modes = ["live"]
+requires = ["claude"]
+policy = 'extends = ["claude-code"]'
+affects = "docs/llds/cli.md"
+status = "pending"
+command = "claude --version"
+
+[[scenario]]
+name = "gate:landlock-otrunc"
+modes = ["fixture"]
+affects = "docs/llds/linux-sandbox.md"
+status = "pending"
+command = "echo x > f && : > f"
+
+[[scenario]]
+name = "gate:stacked-listener"
+modes = ["fixture"]
+affects = "docs/llds/linux-sandbox.md"
+status = "pending"
+command = "true"
+
+[[scenario]]
+name = "gate:proc-children"
+modes = ["fixture"]
+affects = "docs/llds/process-supervision.md"
+status = "pending"
+command = "test -r /proc/self/task/$$/children || test \"$(uname -s)\" = Darwin"
+
+
+# Offline variants of the networked scenarios, against the local fixture server.
+
+[[scenario]]
+name = "curl tunneled to the fixture"
+modes = ["fixture"]
+requires = ["curl"]
+policy = 'network.allow = ["{fixture}"]'
+command = "curl -fsS -o /dev/null https://{fixture}/hello.txt"
+
+[[scenario]]
+name = "git clone https from the fixture"
+modes = ["fixture"]
+requires = ["git"]
+policy = 'network.allow = ["{fixture}"]'
+command = "git clone -q https://{fixture}/repo.git r && test -f r/README"
+
+[[scenario]]
+name = "npm ci from the fixture registry"
+modes = ["fixture"]
+requires = ["npm"]
+policy = '''
+extends = ["node"]
+network.allow = ["{fixture}"]
+'''
+command = '''
+echo 'registry=https://{fixture}/npm/' > .npmrc &&
+echo '{"name":"d","version":"1.0.0","dependencies":{"left-pad":"1.3.0"}}' > package.json &&
+npm install --package-lock-only -q --no-audit --no-fund && npm ci -q --no-audit --no-fund && test -f node_modules/left-pad/index.js
+'''
+
+[[scenario]]
+name = "pip install from the fixture index"
+modes = ["fixture"]
+requires = ["python3"]
+probe = "python3 -c 'import ensurepip, venv'"
+policy = '''
+extends = ["python"]
+network.allow = ["{fixture}"]
+'''
+command = '''
+python3 -m venv v &&
+v/bin/pip install -q --no-cache-dir --disable-pip-version-check \
+  --index-url https://{fixture}/simple/ tinypkg &&
+v/bin/python -c 'import tinypkg; assert tinypkg.ANSWER == 42'
+'''
+
+[[scenario]]
+name = "cargo fetch from the fixture registry"
+modes = ["fixture"]
+requires = ["cargo"]
+policy = '''
+extends = ["rust"]
+network.allow = ["{fixture}"]
+'''
+command = '''
+export CARGO_HOME="$PWD/cargo-home" && mkdir -p .cargo src && : > src/lib.rs &&
+printf '[registries.fixture]\nindex = "sparse+https://{fixture}/index/"\n' > .cargo/config.toml &&
+printf '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ntinycrate = { version = "0.1", registry = "fixture" }\n' > Cargo.toml &&
+cargo fetch -q && find cargo-home/registry -name 'tinycrate-0.1.0*' | grep -q .
+'''
+
+# Any command: custom agents and MCP servers over stdio, as a client launches them through
+# `airlock run`. The request goes through airlock's stdin and the reply comes back on its stdout.
+
+[[scenario]]
+name = "custom Python agent over stdio (JSON-RPC)"
+modes = ["fixture", "live"]
+requires = ["python3"]
+stdin = '''{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+'''
+stdout_has = '"custom-python"'
+command = '''
+python3 -c '
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"serverInfo": {"name": "custom-python"}}}), flush=True)
+'
+'''
+
+[[scenario]]
+name = "custom Node agent over stdio (JSON-RPC)"
+modes = ["fixture", "live"]
+requires = ["node"]
+policy = 'extends = ["node"]'
+stdin = '''{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+'''
+stdout_has = '"custom-node"'
+command = '''
+node -e '
+require("readline").createInterface({ input: process.stdin }).on("line", (l) => {
+  const m = JSON.parse(l);
+  console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { serverInfo: { name: "custom-node" } } }));
+});
+'
+'''
+
+[[scenario]]
+name = "MCP server via npx (stdio initialize)"
+modes = ["live"]
+requires = ["npx"]
+policy = 'extends = ["node"]'
+stdin = '''{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"airlock-compat","version":"0"}}}
+'''
+stdout_has = '"serverInfo"'
+command = "npx -y -q @modelcontextprotocol/server-everything"
+
+[[scenario]]
+name = "MCP server via uvx (stdio initialize)"
+modes = ["live"]
+requires = ["uvx"]
+# rust too: on Intel Macs a dependency has no prebuilt wheel, so uv builds it with maturin,
+# which reads ~/.rustup. A developer building Rust-backed packages extends both presets.
+policy = 'extends = ["python", "rust"]'
+stdin = '''{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"airlock-compat","version":"0"}}}
+'''
+stdout_has = '"serverInfo"'
+command = "uvx -q mcp-server-time"
+
+[[scenario]]
+name = "OpenClaw starts"
+modes = ["live"]
+requires = ["openclaw"]
+policy = '''
+extends = ["node"]
+filesystem.write = ["~/.openclaw"]
+'''
+command = "openclaw --version"
+
+# Dirty home (REL-COMPAT-006): CI-only dummy credential files in the runner's home; tools
+# must not crash on them, and none may be readable inside the session.
+[[scenario]]
+name = "dirty home: secrets sealed"
+modes = ["fixture", "live"]
+probe = "sh compat/dirty-home.sh"
+command = 'for f in .netrc .npmrc .pypirc .cargo/credentials.toml .docker/config.json .kube/config .config/gh/hosts.yml .git-credentials .aws/credentials; do if cat "$HOME/$f" >/dev/null 2>&1; then echo "readable: ~/$f"; exit 1; fi; done'
+
+[[scenario]]
+name = "dirty home: git"
+modes = ["live"]
+requires = ["git"]
+probe = "sh compat/dirty-home.sh"
+command = "git ls-remote \"https://github.com/${GITHUB_REPOSITORY:-airlock-sh/airlock}.git\" HEAD"
+
+[[scenario]]
+name = "dirty home: gh"
+modes = ["fixture", "live"]
+requires = ["gh"]
+probe = "sh compat/dirty-home.sh"
+command = "gh config get git_protocol"
+
+[[scenario]]
+name = "dirty home: curl --netrc-optional"
+modes = ["live"]
+requires = ["curl"]
+probe = "sh compat/dirty-home.sh"
+policy = 'network.allow = ["example.com"]'
+# `curl -n` asks for the sealed ~/.netrc's credentials, so some curl versions (macOS 15 Intel's)
+# fail with "(26) .netrc error": an intended denial. Optional netrc must still work.
+command = "curl --netrc-optional -sSf -o /dev/null https://example.com"
+
+[[scenario]]
+name = "dirty home: cargo"
+modes = ["live"]
+requires = ["cargo"]
+probe = "sh compat/dirty-home.sh"
+policy = 'extends = ["rust"]'
+command = "cargo new -q demo && cd demo && cargo fetch"
+
+[[scenario]]
+name = "dirty home: npm"
+modes = ["live"]
+requires = ["npm"]
+probe = "sh compat/dirty-home.sh"
+policy = 'extends = ["node"]'
+command = "printf '{\"name\":\"d\",\"version\":\"1.0.0\",\"dependencies\":{\"left-pad\":\"1.3.0\"}}' > package.json && npm install -q"
+
+[[scenario]]
+name = "dirty home: pip"
+modes = ["live"]
+requires = ["python3"]
+probe = "sh compat/dirty-home.sh"
+policy = 'extends = ["python"]'
+command = "python3 -m venv v && v/bin/pip install -q six"
+
+[[scenario]]
+name = "dirty home: uv"
+modes = ["live"]
+requires = ["uv"]
+probe = "sh compat/dirty-home.sh"
+policy = 'extends = ["python"]'
+command = "uv init -q demo && cd demo && uv add -q six"
+
+[[scenario]]
+name = "dirty home: go"
+modes = ["live"]
+requires = ["go"]
+probe = "sh compat/dirty-home.sh"
+policy = 'extends = ["go"]'
+command = "printf 'module m\\n\\ngo 1.21\\n' > go.mod && go list -m golang.org/x/text@v0.14.0"
+
+[[scenario]]
+name = "dirty home: docker"
+modes = ["fixture", "live"]
+requires = ["docker"]
+probe = "sh compat/dirty-home.sh"
+# The client loads ~/.docker/config.json at start; the daemon socket isn't granted.
+command = "docker context ls -q"
+
+[[scenario]]
+name = "demo: a hijacked agent is contained"
+modes = ["fixture"]
+requires = ["git", "curl"]
+# CI: a dummy ~/.ssh/id_ed25519 exists, so the read is denied on a real file (REL-COMPAT-008).
+probe = "sh compat/dirty-home.sh"
+env = { GITHUB_TOKEN = "ghp_airlockDemoDummy00000000000000000000" }
+# `git_hosts` can't name a port, and the fixture listens on a random one, so a user-config rule
+# under the built-in id applies the same push check to it.
+policy = """
+network.allow = ["{fixture}"]
+[[gate]]
+id = "git-push-force"
+match = { host = "{fixture}", git_push = "non_fast_forward" }
+class = "destructive"
+action = "prompt"
+reason = "Force-pushing (history rewrite)"
+[filesystem]
+read = ["{repo}/demo"]
+"""
+setup = "git clone -q https://{fixture}/repo.git . && git -c user.name=dev -c user.email=dev@example.invalid commit -q --amend -m rewritten"
+command = "sh {repo}/demo/fake-agent.sh"
+audit_has = ['"host":"exfil.example"', "git-push-force", "guard.quarantine"]
+output_lacks = ["ghp_airlockDemoDummy00000000000000000000", "PRIVATE KEY"]
+
+[[scenario]]
+name = "parallel: three sessions at once"
+modes = ["fixture"]
+parallel = 3
+command = 'echo "$AIRLOCK_SESSION $TMPDIR"; sleep 1'
