@@ -158,10 +158,10 @@ v0.1.1, [result file](bench/results/published/macos-arm64.json); method in
 
 | | macOS 15.6, Apple M4 | Bar |
 |---|---|---|
-| airlock's pre-spawn setup, p50 / p95 | 1.39 / 1.44 ms | p50 < 1.5 ms |
-| Launch until the agent execs, over launching it directly, p50 | 5.11 ms | published |
-| Added latency per proxied request, p99 (tunnel / intercept / with credential swap and scrub) | 0.00 / 0.02 / 0.13 ms | < 1 ms |
-| Idle rss of the airlock process | 6.6 MB | < 15 MB |
+| airlock's pre-spawn setup, p50 / p95 | 1.45 / 1.74 ms | p50 < 1.5 ms |
+| Launch until the agent execs, over launching it directly, p50 | 5.32 ms | published |
+| Added latency per proxied request, p99 (tunnel / intercept / with credential swap and scrub) | 0.00 / 0.02 / 0.14 ms | < 1 ms |
+| Idle rss of the airlock process | 6.5 MB | < 15 MB |
 
 ## Threat model
 
