@@ -214,6 +214,15 @@ fn sign_001_macos() {
             "AIRLOCK_TEAM_ID=",
         ],
     );
+    // Tag builds say so in `airlock version` (CLI-CMD-005), on Linux through cross as well.
+    has_all(
+        "release.yml",
+        &r,
+        &[
+            "RELEASE_SIGNED: ${{ github.event_name == 'push' && '1' || '' }}",
+            "CROSS_BUILD_ENV_PASSTHROUGH: RELEASE_SIGNED",
+        ],
+    );
     assert!(
         !r.contains("--type execute"),
         "--type execute rejects every command-line binary"
@@ -358,7 +367,12 @@ fn inst_001_homebrew() {
         !f.contains("cargo") && !f.contains("depends_on \"rust\""),
         "installs the signed binary, not a source build"
     );
-    has_all("release.yml", &release(), &["airlock-sh/homebrew-tap"]);
+    // The tap token must reach `git push`, not only `gh` (v0.1.0's tap push failed without it).
+    has_all(
+        "release.yml",
+        &release(),
+        &["airlock-sh/homebrew-tap", "gh auth setup-git"],
+    );
 }
 
 // @spec REL-INST-008
@@ -914,15 +928,18 @@ fn repo_004_readme_order() {
         "docs/guide.md",
         "github.com/airlock-sh/airlock/discussions",
         "</div>",
+        "on the wire",
         "airlock run -- <any-command>",
+        "L7 proxy",
+        "hash-chained audit log",
         "Landlock + seccomp",
         "Seatbelt",
         "No SDK, no code changes",
         "LLM guardrail",
-        "**Sealed credentials.**",
-        "**Placeholder secrets.**",
-        "**Gated mutations.**",
-        "**Tamper-evident audit.**",
+        "**Wire-level `git push` gating.**",
+        "**Foreign-credential refusal.**",
+        "**Semantic API gating.**",
+        "**Namespace-free containment.**",
         "See it stop an attack",
         "demo/record.sh",
         "## Quickstart",
